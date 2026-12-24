@@ -1,0 +1,110 @@
+name: Linux musl release
+
+on:
+  push:
+    tags: ['v*-musl']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            upx_arch: amd64
+            upx_sha256: a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            upx_arch: arm64
+            upx_sha256: e227cff8f0458b9754c9fa8747d094237b34be0ad5466d6fc89d7cee542963a8
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check version and install the pinned Rust toolchain
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$GITHUB_REF_NAME" == "v$version-musl" ]] || { echo "Expected v$version-musl" >&2; exit 1; }
+          rustc -Vv  # rustup installs the toolchain from rust-toolchain.toml
+          rustup target add "$TARGET"
+          rustup component add rust-docs
+      - name: Build CLI and MCP server
+        run: |
+          CARGO_ENCODED_RUSTFLAGS=$(python3 scripts/release-build-paths.py flags)
+          export CARGO_ENCODED_RUSTFLAGS
+          cargo build --release --locked --target "$TARGET" --bin zword --bin zword-mcp
+      - name: Check static linkage and run both binaries
+        run: |
+          cd "target/$TARGET/release"
+          for bin in zword zword-mcp; do
+            segments=$(readelf -lW "$bin")
+            dynamic=$(readelf -dW "$bin")
+            if [[ "$segments" == *INTERP* || "$dynamic" == *"(NEEDED)"* ]]; then
+              echo "$bin needs a dynamic loader or shared library" >&2
+              exit 1
+            fi
+            "./$bin" --version
+          done
+      - name: Prepare original and UPX archives
+        env:
+          UPX_ARCH: ${{ matrix.upx_arch }}
+          UPX_SHA256: ${{ matrix.upx_sha256 }}
+        run: |
+          upx="upx-5.3.1-${UPX_ARCH}_linux"
+          curl -fsSL --retry 3 "https://github.com/upx/upx/releases/download/v5.3.1/$upx.tar.xz" -o upx.tar.xz
+          echo "$UPX_SHA256  upx.tar.xz" | sha256sum -c -
+          tar -xJf upx.tar.xz "$upx/upx"
+
+          name="zword-$GITHUB_REF_NAME-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/"{zword,zword-mcp} LICENSE "dist/$name/"
+          python3 scripts/generate-third-party-notices.py --target "$TARGET" \
+            --output "dist/$name/THIRD-PARTY-NOTICES.txt"
+          for suffix in '' '-upx'; do
+            if [[ -n "$suffix" ]]; then
+              for bin in zword zword-mcp; do
+                "$upx/upx" -q "dist/$name/$bin"
+                "$upx/upx" -t "dist/$name/$bin"
+                "dist/$name/$bin" --version
+              done
+            fi
+            python3 scripts/release_guides.py "dist/$name" --repository "$GITHUB_REPOSITORY" --revision "$GITHUB_SHA"
+            (cd "dist/$name" && sha256sum --check --quiet SHA256SUMS)
+            tar -C dist -czf "dist/$name$suffix.tar.gz" "$name"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: '*-unknown-linux-musl'
+          merge-multiple: true
+      - name: Publish both architectures and SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archives=(zword-*.tar.gz)
+          [[ ${#archives[@]} == 4 ]]
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Zword $GITHUB_REF_NAME" \
+            --notes "Unofficial static Linux builds of [Zword](https://github.com/sai2fast/zword/releases/tag/${GITHUB_REF_NAME%-musl}). Each archive includes zword and zword-mcp. Choose x86_64 or aarch64. Packages marked -upx are compressed with UPX." \
+            "${archives[@]}" SHA256SUMS

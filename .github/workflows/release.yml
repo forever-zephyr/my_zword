@@ -9,7 +9,7 @@ run-name: Release ${{ inputs.tag || github.ref_name }}
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "!v*-musl"]
   workflow_dispatch:
     inputs:
       tag:
